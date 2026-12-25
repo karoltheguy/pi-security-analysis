@@ -40,14 +40,23 @@ const TIERS = ["low", "medium", "high", "max"];
 const PRODUCTS = ["PI-SECURITY-RESULTS.jsonl", "PI-SECURITY-RESULTS.sarif"];
 const RUN_SUBDIR = ".pi-security-analysis-run";
 
+// Report-directory shape the Python scripts enforce (REPORT_DIR_RE in
+// scripts/patch_artifacts.py): PI-SECURITY- followed by digits and hyphens.
+// Directory names come out of the *scanned* repository, so a looser filter
+// lets a planted name carry shell metacharacters into the SARIF upload hook
+// (F1 of the 2026-12-25 self-scan); this class excludes them entirely.
+const REPORT_DIR_RE = /^PI-SECURITY-[0-9][0-9-]*$/;
+
 // PI-SECURITY-* product directory names in repoDir, newest last
-// (timestamps sort lexicographically: PI-SECURITY-YYYYMMDD-HHMMSS). Stale
+// (timestamps sort lexicographically: PI-SECURITY-YYYYMMDD-HHMMSS). Names are
+// validated against REPORT_DIR_RE — a scanned repo can plant anything, and a
+// planted name must never reach the SARIF upload hook's shell. Stale
 // directories from earlier runs are kept in the list; callers pick.
 function productDirs(repoDir) {
   try {
     return fs
       .readdirSync(repoDir)
-      .filter((e) => e.startsWith("PI-SECURITY-"))
+      .filter((e) => REPORT_DIR_RE.test(e))
       .sort();
   } catch {
     return [];
@@ -491,7 +500,9 @@ if (isMain) {
     // Optional SARIF upload hook (PI_SECURITY_SARIF_UPLOAD): after a clean run
     // (exit 0) it runs exactly once with the SARIF product path as its single
     // argument. It never fires on exit 1 or 3, and its failure never changes
-    // the exit code.
+    // the exit code. shell:true is the documented contract (the hook is a
+    // command, possibly with arguments); the path is safe because
+    // findProductDir only returns names matching REPORT_DIR_RE.
     const hook = process.env.PI_SECURITY_SARIF_UPLOAD;
     if (shouldUploadSarif({ exitCode, hook })) {
       const dir = findProductDir(repo);

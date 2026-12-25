@@ -163,6 +163,29 @@ failed = !report(
       "findProductDir: picks the delivered dir over the stale one",
       findProductDir(tmp) === "PI-SECURITY-20261225-183654",
     ) || failed;
+
+    // F1 regression: a planted dir whose name carries shell metacharacters and
+    // sorts last must be ignored — it must never reach the SARIF upload hook.
+    const planted = path.join(tmp, "PI-SECURITY-zzz;touch pwned");
+    fs.mkdirSync(planted, { recursive: true });
+    fs.writeFileSync(path.join(planted, "PI-SECURITY-RESULTS.jsonl"), "{}");
+    fs.writeFileSync(path.join(planted, "PI-SECURITY-RESULTS.sarif"), "{}");
+    fs.writeFileSync(path.join(planted, "PI-SECURITY-REVISION-x.json"), "{}");
+    failed = !report(
+      "findProductDir: planted metacharacter dir is ignored",
+      findProductDir(tmp) === "PI-SECURITY-20261225-183654",
+    ) || failed;
+    const plantedOnly = fs.mkdtempSync(path.join(os.tmpdir(), "pi-security-planted-"));
+    const planted2 = path.join(plantedOnly, "PI-SECURITY-zzz;touch pwned");
+    fs.mkdirSync(planted2);
+    fs.writeFileSync(path.join(planted2, "PI-SECURITY-RESULTS.jsonl"), "{}");
+    fs.writeFileSync(path.join(planted2, "PI-SECURITY-RESULTS.sarif"), "{}");
+    fs.writeFileSync(path.join(planted2, "PI-SECURITY-REVISION-x.json"), "{}");
+    failed = !report(
+      "productsPresent: a planted metacharacter dir alone does not count",
+      productsPresent(plantedOnly) === false,
+    ) || failed;
+    fs.rmSync(plantedOnly, { recursive: true, force: true });
     failed = !report(
       "needsDeliveryGate: products present → false even with a run dir",
       needsDeliveryGate({ productsPresent: true }) === false,
