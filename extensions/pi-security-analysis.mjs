@@ -456,8 +456,9 @@ export default function (pi) {
   pi.on("session_start", async (_event, ctx) => {
     // Register the scan workflow. The script is read once here and captured
     // in the closure; resolve() is synchronous and does no I/O. Re-running
-    // session_start (resume/fork/reload) disposes the prior registration
-    // first, so nothing is silently overwritten.
+    // session_start (resume/fork/reload) disposes this instance's prior
+    // registration first; a registration left by a *different* instance of the
+    // extension in the same session is tolerated below (reused, not crashed).
     let script;
     try {
       script = readFileSync(new URL("../workflows/scan.js", import.meta.url), "utf8");
@@ -465,17 +466,27 @@ export default function (pi) {
       script = null;
     }
     scanRegistration?.dispose();
-    scanRegistration = registerWorkflowResource({
-      sessionId: ctx.sessionManager.getSessionId(),
-      definition: {
-        name: "pi-security-analysis.scan",
-        version: 1,
-        resolve: () =>
-          script === null
-            ? { error: "workflows/scan.js is not available in this installation" }
-            : { script },
-      },
-    });
+    try {
+      scanRegistration = registerWorkflowResource({
+        sessionId: ctx.sessionManager.getSessionId(),
+        definition: {
+          name: "pi-security-analysis.scan",
+          version: 1,
+          resolve: () =>
+            script === null
+              ? { error: "workflows/scan.js is not available in this installation" }
+              : { script },
+        },
+      });
+    } catch (err) {
+      // Another copy of this extension already registered the workflow in this
+      // session — e.g. the skill is both globally installed and loaded from a
+      // checkout, or the extension was reloaded mid-session so this fresh module
+      // instance cannot dispose the prior instance's handle. The resource is
+      // already available and identical, so reuse it rather than crashing.
+      if (!/already registered/i.test(String(err && err.message))) throw err;
+      scanRegistration = undefined;
+    }
     const warning = await pythonPreflight();
     if (ctx.mode === "tui") {
       // Never write raw stdout in the TUI: it lands in the middle of the
