@@ -96,7 +96,11 @@ Run a scan headless, without a session: `node harness/cli.mjs scan <repo> --effo
 
 For long-lived CI use the harness has an RPC mode (`node harness/cli.mjs rpc`) that keeps a session open across runs.
 
-Exit codes: 0 clean, 1 failure, 2 bad args, 3 refused (a clean stop without products).
+A headless run loads only what it needs: this skill, its extension, pi-subagents, and the `pi-provider-litellm` model provider from your user-level Pi install (with its MCP feature turned off). Your other globally installed Pi extensions are not loaded, so a model that comes from a different provider extension is not available to a headless scan.
+
+If a scan ends its turn without writing a report, the harness prompts the same session once more to finish the job before it settles on an exit code.
+
+Exit codes: 0 clean, 1 failure, 2 bad args, 3 refused (a clean stop that still has no products after that second prompt).
 
 While a headless scan runs, progress streams to stderr — a timestamped line per
 tool start/end, the assistant's streamed text, and a heartbeat every 60s — so a
@@ -112,6 +116,21 @@ Metrics stay local: `PI_SECURITY_METRICS=1` appends one JSON line per helper ste
 ## Metrics
 
 Metrics are opt-in and local. Set `PI_SECURITY_METRICS=1` and the extension appends one JSON line per helper step to `~/.pi/pi-security-metrics.jsonl` — scans started and finished, patches written, and which step failed when one does. With the variable unset the extension writes nothing: metrics are off by default, and nothing ever leaves your machine.
+
+## Development
+
+Run the tests that need no model, which are also the ones CI runs:
+
+```bash
+npm install
+npm test
+for t in tests/test_*.py; do python3 "$t" || break; done
+node harness/sarif-upload-test.mjs
+```
+
+[tests/TEST-PLAN.md](tests/TEST-PLAN.md) covers the rest, up to scanning this repository with itself, which needs a configured model.
+
+To release, run `npm version patch` (or `minor` / `major`) from a clean, up-to-date `main`. That bumps the version, commits, tags, and pushes; CI then runs the tests, stages the package on npm, and creates the GitHub release. The new version is public on npm once a maintainer approves the staged package.
 
 ## Security
 
