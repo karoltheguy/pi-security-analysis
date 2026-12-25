@@ -29,6 +29,14 @@ jobs:
             python3 "$t"
             echo "::endgroup::"
           done
+      - name: Run Node extension tests
+        run: |
+          echo "::group::test/ (node --test)"
+          npm test
+          echo "::endgroup::"
+          echo "::group::harness/sarif-upload-test.mjs"
+          node harness/sarif-upload-test.mjs
+          echo "::endgroup::"
 
   publish:
     needs: test

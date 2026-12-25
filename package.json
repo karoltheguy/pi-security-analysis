@@ -22,11 +22,17 @@
     "autofix"
   ],
   "pi": {
-    "skills": ["."],
-    "extensions": ["./extensions/pi-security-analysis.mjs"]
+    "skills": [
+      "."
+    ],
+    "extensions": [
+      "./extensions/pi-security-analysis.mjs"
+    ]
   },
   "pi-subagents": {
-    "agents": ["./agents"]
+    "agents": [
+      "./agents"
+    ]
   },
   "dependencies": {
     "pi-subagents": "0.91.0"
@@ -35,6 +41,12 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "postinstall": "node scripts/fix-brace-expansion.mjs"
+    "postinstall": "node scripts/fix-brace-expansion.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "allowScripts": {
+    "@google/genai@2.21.0": true,
+    "esbuild@0.28.2": true,
+    "protobufjs@7.6.6": true
   }
 }

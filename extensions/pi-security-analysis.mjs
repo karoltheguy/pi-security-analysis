@@ -9,7 +9,7 @@
 import { execFile } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, normalize } from "node:path";
+import { basename, dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerWorkflowResource } from "pi-subagents/workflow-resources";
 
@@ -384,13 +384,13 @@ function metricsEvent(event) {
     body = stepFailed(script, textOf(event.content), event.details);
   } else if (script === "write_scan_meta.py" && positionals.length >= 2) {
     name = "scan_started";
-    body = scanStarted(join(process.cwd(), positionals[1]), options);
+    body = scanStarted(resolve(process.cwd(), positionals[1]), options);
   } else if (script === "render_report.py" && positionals.length >= 1) {
     name = "scan_finished";
-    body = scanFinished(join(process.cwd(), options["--products-dir"] || positionals[0]));
+    body = scanFinished(resolve(process.cwd(), options["--products-dir"] || positionals[0]));
   } else if (script === "patch_artifacts.py" && positionals.length >= 2) {
     name = "patches_written";
-    body = patchesWritten(join(process.cwd(), positionals[1]));
+    body = patchesWritten(resolve(process.cwd(), positionals[1]));
   } else {
     return;
   }
