@@ -2,7 +2,9 @@
 // Spawns `node cli.mjs scan <fixture-repo> --effort low` against a temporary
 // fixture git repo and asserts the exit code and the PI-SECURITY-* product
 // directory contents; also checks the bad-args path (exit 2 + usage on
-// stderr) and the refused-outcome mapping (mapOutcome: 3/0/1).
+// stderr), the refused-outcome mapping (mapOutcome: 3/0/1), and the issue-#39
+// completion-gate helpers (findProductDir/productsPresent/findRunDir with
+// stale directories, needsDeliveryGate, buildGatePrompt).
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -10,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { mapOutcome } from "./print.mjs";
+import { mapOutcome, findProductDir, productsPresent, findRunDir, needsDeliveryGate, buildGatePrompt } from "./print.mjs";
 
 const harnessDir = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.join(harnessDir, "cli.mjs");
@@ -68,6 +70,88 @@ failed = !report(
   "mapOutcome: error → 1",
   mapOutcome({ errored: true, productsPresent: false }) === 1,
 ) || failed;
+
+// --- completion-gate helper unit checks (issue #39) ---
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-security-gate-"));
+  const repoRoot = path.join(tmp, "repo-root");
+  try {
+    // Empty repo: nothing found; the gate still fires on a product-less stop
+    // (the harness prompt always carries the cost acknowledgment, so a clean
+    // stop without products is always a compliance gap).
+    failed = !report("findRunDir: no PI-SECURITY dirs → undefined", findRunDir(tmp) === undefined) || failed;
+    failed = !report("findProductDir: no PI-SECURITY dirs → undefined", findProductDir(tmp) === undefined) || failed;
+    failed = !report(
+      "needsDeliveryGate: no products, no run dir → true (recipe gate)",
+      needsDeliveryGate({ productsPresent: false }) === true,
+    ) || failed;
+    failed = !report(
+      "needsDeliveryGate: products present → false",
+      needsDeliveryGate({ productsPresent: true }) === false,
+    ) || failed;
+
+    // Stale run dir (analysis ran, delivery never finished): gate fires.
+    const stale = path.join(tmp, "PI-SECURITY-20260101-000000");
+    fs.mkdirSync(path.join(stale, ".pi-security-analysis-run"), { recursive: true });
+    failed = !report(
+      "findRunDir: stale run dir found",
+      findRunDir(tmp) === path.join(stale, ".pi-security-analysis-run"),
+    ) || failed;
+    failed = !report(
+      "productsPresent: run dir without products → false",
+      productsPresent(tmp) === false,
+    ) || failed;
+    failed = !report(
+      "needsDeliveryGate: no products + run dir → true (delivery gate)",
+      needsDeliveryGate({ productsPresent: false }) === true,
+    ) || failed;
+
+    // Newer run dir wins when several exist (the issue's repo had two).
+    const fresh = path.join(tmp, "PI-SECURITY-20261225-183654");
+    fs.mkdirSync(path.join(fresh, ".pi-security-analysis-run"), { recursive: true });
+    failed = !report(
+      "findRunDir: newest run dir wins",
+      findRunDir(tmp) === path.join(fresh, ".pi-security-analysis-run"),
+    ) || failed;
+
+    // Delivered products: no gate, and findProductDir picks the product dir
+    // even when a stale product-less dir sorts around it.
+    fs.writeFileSync(path.join(fresh, "PI-SECURITY-RESULTS.jsonl"), "{}");
+    fs.writeFileSync(path.join(fresh, "PI-SECURITY-RESULTS.sarif"), "{}");
+    fs.writeFileSync(path.join(fresh, "PI-SECURITY-REVISION-20261225.json"), "{}");
+    failed = !report("productsPresent: all three products → true", productsPresent(tmp) === true) || failed;
+    failed = !report(
+      "findProductDir: picks the delivered dir over the stale one",
+      findProductDir(tmp) === "PI-SECURITY-20261225-183654",
+    ) || failed;
+    failed = !report(
+      "needsDeliveryGate: products present → false even with a run dir",
+      needsDeliveryGate({ productsPresent: true }) === false,
+    ) || failed;
+
+    // Delivery-variant gate prompt (run dir exists): absolute script paths,
+    // run dir, spec, and the empty-scope exception must all appear.
+    const gate = buildGatePrompt({ repo: tmp, runDir: findRunDir(tmp), repoRoot });
+    failed = !report("gate prompt: names save_result.py with its path", gate.includes(`${repoRoot}/scripts/save_result.py`)) || failed;
+    failed = !report("gate prompt: names render_report.py with its path", gate.includes(`${repoRoot}/scripts/render_report.py`)) || failed;
+    failed = !report("gate prompt: names the run dir", gate.includes(path.join(tmp, "PI-SECURITY-20261225-183654", ".pi-security-analysis-run"))) || failed;
+    failed = !report("gate prompt: points at the report spec", gate.includes(`${repoRoot}/specs/report-spec.md`)) || failed;
+    failed = !report("gate prompt: forbids ending the turn before products exist", /do not end the turn until/i.test(gate)) || failed;
+    failed = !report("gate prompt: carries the empty-scope exception", gate.includes("coverage.emptyScope")) || failed;
+    failed = !report("gate prompt: delivery variant does not restart the recipe", !gate.includes("from step 4")) || failed;
+
+    // Recipe-variant gate prompt (no run dir): restarts the scan from step 4.
+    const recipeGate = buildGatePrompt({ repo: tmp, runDir: undefined, repoRoot });
+    failed = !report("recipe gate: says the scan never started", recipeGate.includes("without running the scan")) || failed;
+    failed = !report("recipe gate: points at jobs/scan-codebase.md step 4", recipeGate.includes("jobs/scan-codebase.md from step 4")) || failed;
+    failed = !report("recipe gate: names write_scan_meta.py with its path", recipeGate.includes(`${repoRoot}/scripts/write_scan_meta.py`)) || failed;
+    failed = !report("recipe gate: names save_result.py and render_report.py", recipeGate.includes(`${repoRoot}/scripts/save_result.py`) && recipeGate.includes(`${repoRoot}/scripts/render_report.py`)) || failed;
+    failed = !report("recipe gate: carries the pipeline-unavailable stop", recipeGate.includes("The scan pipeline is unavailable in this session")) || failed;
+    failed = !report("recipe gate: carries the empty-scope exception", recipeGate.includes("coverage.emptyScope")) || failed;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
 
 // --- bad-args case: `scan` with no repo argument ---
 {

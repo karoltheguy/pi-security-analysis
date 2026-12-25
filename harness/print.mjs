@@ -3,10 +3,20 @@
 // builds the one-shot invocation text (a specific job request that skips the
 // front-desk menu, with the effort tier, the scope when given, and explicit
 // cost acknowledgment so the fixed step-3 confirmation is skipped), and boots
-// the one-shot session via the SDK's runPrintMode with the same three
-// resources as createAgentSessionRuntime() in runtime.mjs.
+// the one-shot session via the SDK's createAgentSessionRuntime() with the same
+// resources as runtime.mjs.
+//
+// The session loop is driven here (not via the SDK's runPrintMode) because of
+// the completion gate for issue #39: a one-shot scan whose model turn ends
+// without report products exits 3 — either the model skipped the delivery
+// pipeline (save_result.py → PI-SECURITY-RESULTS.md → render_report.py) after
+// presenting findings, or it never ran the recipe at all. After the scan turn,
+// if the repo has no products, one extra prompt is sent to the SAME session
+// forcing completion (the delivery pipeline when a PI-SECURITY-* run directory
+// exists, the recipe from step 4 otherwise), then the outcome is re-checked.
 // Exit codes: 0 clean run, 1 failure, 2 bad args,
-// 3 refused (clean stop without products, e.g. an unattended gate).
+// 3 refused (clean stop without products, e.g. an unattended gate, an empty
+// scope, or a delivery gate that could not complete).
 // Optional SARIF upload hook: set PI_SECURITY_SARIF_UPLOAD to a command; it runs
 // exactly once after a clean run (exit 0) with the SARIF product path as its
 // single argument. It never fires on exit 1 or 3, and its failure never
@@ -17,47 +27,147 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { runPrintMode } from "@earendil-works/pi-coding-agent";
 import { createAgentSessionRuntime } from "./runtime.mjs";
 
 const USAGE = "usage: scan <repo> --effort <low|medium|high|max> [--scope <dirs>]";
 const TIERS = ["low", "medium", "high", "max"];
 
-// Outcome mapping (unit-testable): the run errored (threw, or the SDK
-// returned a non-zero code) → 1; it completed without error and the scanned
-// repo has a PI-SECURITY-* product directory with all three products → 0;
-// it completed without error but produced no products (the agent stopped
+const PRODUCTS = ["PI-SECURITY-RESULTS.jsonl", "PI-SECURITY-RESULTS.sarif"];
+const RUN_SUBDIR = ".pi-security-analysis-run";
+
+// PI-SECURITY-* product directory names in repoDir, newest last
+// (timestamps sort lexicographically: PI-SECURITY-YYYYMMDD-HHMMSS). Stale
+// directories from earlier runs are kept in the list; callers pick.
+function productDirs(repoDir) {
+  try {
+    return fs
+      .readdirSync(repoDir)
+      .filter((e) => e.startsWith("PI-SECURITY-"))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function hasAllProducts(dir) {
+  let products;
+  try {
+    products = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  return (
+    products.includes(PRODUCTS[0]) &&
+    products.includes(PRODUCTS[1]) &&
+    products.some((p) => p.startsWith("PI-SECURITY-REVISION-") && p.endsWith(".json"))
+  );
+}
+
+// The PI-SECURITY-* product directory in repoDir, or undefined if there is
+// none. When several exist (stale runs), the newest one holding all three
+// products wins; otherwise the newest directory by name.
+export function findProductDir(repoDir) {
+  const dirs = productDirs(repoDir);
+  if (dirs.length === 0) return undefined;
+  const withProducts = dirs.filter((d) => hasAllProducts(path.join(repoDir, d)));
+  const picked = withProducts.length > 0 ? withProducts : dirs;
+  return picked[picked.length - 1];
+}
+
+// Whether repoDir holds any PI-SECURITY-* product directory with all three
+// products (RESULTS.jsonl, RESULTS.sarif, REVISION-*.json).
+export function productsPresent(repoDir) {
+  return productDirs(repoDir).some((d) => hasAllProducts(path.join(repoDir, d)));
+}
+
+// The most recent PI-SECURITY-*/<RUN_SUBDIR> run directory in repoDir, or
+// undefined if no scan run directory exists. Its presence is the harness's
+// evidence that the analysis ran but the delivery pipeline did not finish.
+export function findRunDir(repoDir) {
+  const dirs = productDirs(repoDir);
+  for (let i = dirs.length - 1; i >= 0; i--) {
+    const runDir = path.join(repoDir, dirs[i], RUN_SUBDIR);
+    try {
+      if (fs.statSync(runDir).isDirectory()) return runDir;
+    } catch {
+      // render_report.py removes the run dir when it completes; keep looking.
+    }
+  }
+  return undefined;
+}
+
+// Outcome mapping (unit-testable): the run errored (threw, or a turn ended
+// with stopReason error/aborted) → 1; it completed without error and the
+// scanned repo has a PI-SECURITY-* product directory with all three products
+// → 0; it completed without error but produced no products (the agent stopped
 // cleanly, e.g. an unattended gate it could not resolve) → 3.
 export function mapOutcome({ errored, productsPresent }) {
   if (errored) return 1;
   return productsPresent ? 0 : 3;
 }
 
-// The PI-SECURITY-* product directory name in repoDir, or undefined if there
-// is none.
-export function findProductDir(repoDir) {
-  try {
-    return fs.readdirSync(repoDir).find((e) => e.startsWith("PI-SECURITY-"));
-  } catch {
-    return undefined;
-  }
+// The completion-gate decision (unit-testable): gate whenever the scan
+// produced no products. The harness prompt always carries the cost
+// acknowledgment, so a refused confirmation cannot legitimately end a run
+// without products — every product-less clean stop is a compliance gap:
+// either the recipe never ran (no run directory) or the analysis ran and the
+// delivery steps were skipped (run directory present). The gate prompt adapts
+// to which evidence exists.
+export function needsDeliveryGate({ productsPresent }) {
+  return !productsPresent;
 }
 
-// Whether repoDir holds a PI-SECURITY-* product directory with all three
-// products (RESULTS.jsonl, RESULTS.sarif, REVISION-*.json).
-export function productsPresent(repoDir) {
-  const dir = findProductDir(repoDir);
-  if (!dir) return false;
-  let products;
-  try {
-    products = fs.readdirSync(path.join(repoDir, dir));
-  } catch {
-    return false;
+// The gate prompt: forces the scan or its delivery on the same session, which
+// still holds the earlier turn's context. Absolute paths keep the model from
+// hunting for them. Two variants by evidence: no run directory → the recipe
+// never ran, so the gate restarts it from step 4; a run directory → the
+// analysis ran, so the gate completes the delivery pipeline.
+export function buildGatePrompt({ repo, runDir, repoRoot }) {
+  const scriptsDir = path.join(repoRoot, "scripts");
+  const specPath = path.join(repoRoot, "specs", "report-spec.md");
+  const deliverTail =
+    `Do not end the turn until ${repo} holds a PI-SECURITY-* directory with PI-SECURITY-RESULTS.jsonl, ` +
+    "PI-SECURITY-RESULTS.sarif, and PI-SECURITY-REVISION-*.json — or, if the scan genuinely cannot be completed, " +
+    "say exactly why.\n\n" +
+    "Exception: coverage.emptyScope (nothing to scan) renders no report — deliver that message and end the turn.";
+  if (!runDir) {
+    return (
+      `The previous turn ended without running the scan: ${repo} holds no PI-SECURITY-* run directory, so ` +
+      "jobs/scan-codebase.md was not followed. Run the scan now, in this session, before ending this turn:\n\n" +
+      "1. Check that the subagent Workflow tool is among the tools you can call right now. If it truly is not, " +
+      'stop with the recipe\'s "The scan pipeline is unavailable in this session" line and nothing else.\n' +
+      `2. Follow jobs/scan-codebase.md from step 4: create the report directory in ${repo} ` +
+      "(mkdir -p PI-SECURITY-<UTC YYYYMMDD-HHMMSS>/.pi-security-analysis-run whose first file is a .gitignore " +
+      "containing `*, plus the top-level PI-SECURITY-<ts>/.gitignore), record the scan with " +
+      `python3 ${scriptsDir}/write_scan_meta.py (step 5), then launch the pi-security-analysis.scan workflow ` +
+      "(step 6) with the arguments the recipe specifies.\n" +
+      "3. Block on the workflow result before ending the turn (a blocking wait such as bg_wait), then complete " +
+      `delivery: run python3 ${scriptsDir}/save_result.py <output-file> <run dir> as a standalone Bash command ` +
+      "(the output file is the path the completion notice names), follow its `next:` line exactly, write " +
+      `<run dir>/PI-SECURITY-RESULTS.md per ${specPath}, and run python3 ${scriptsDir}/render_report.py ` +
+      "<run dir> --products-dir PI-SECURITY-<ts>.\n\n" +
+      deliverTail
+    );
   }
+  const productDir = path.basename(path.dirname(runDir));
   return (
-    products.includes("PI-SECURITY-RESULTS.jsonl") &&
-    products.includes("PI-SECURITY-RESULTS.sarif") &&
-    products.some((p) => p.startsWith("PI-SECURITY-REVISION-") && p.endsWith(".json"))
+    `The previous scan turn ended without writing the report products, but the run directory ${runDir} exists — ` +
+    "the analysis ran and the delivery pipeline from jobs/scan-codebase.md (step 6) was skipped. " +
+    "Complete the delivery now, before ending this turn:\n\n" +
+    `1. Find the scan workflow's output file: the Workflow completion notice in the previous turn names it ` +
+    "(a path under subagent-artifacts, e.g. .../outputs/<runId>/host/<key>.log). Run the saver on that exact file " +
+    "as a standalone Bash command (never chain with &&, |, or ;):\n" +
+    `   python3 ${scriptsDir}/save_result.py <output-file> ${runDir}\n` +
+    "2. save_result.py prints one `next:` line — follow it exactly. It may require another Workflow call " +
+    "(chained verification): run it, block on its result, and run save_result.py on the new output file, " +
+    "repeating until the `next:` line says to write the report.\n" +
+    `3. Write ${path.join(runDir, "PI-SECURITY-RESULTS.md")} from findings.json and coverage.json per ${specPath} — ` +
+    "read the spec first; it is the contract for the report.\n" +
+    `4. Run the renderer as a standalone Bash command:\n` +
+    `   python3 ${scriptsDir}/render_report.py ${runDir} --products-dir ${productDir}\n` +
+    `5. Confirm ${path.join(repo, productDir)} holds PI-SECURITY-RESULTS.jsonl, PI-SECURITY-RESULTS.sarif, and ` +
+    "PI-SECURITY-REVISION-*.json. " +
+    deliverTail
   );
 }
 
@@ -67,9 +177,9 @@ export function shouldUploadSarif({ exitCode, hook }) {
   return exitCode === 0 && typeof hook === "string" && hook.length > 0;
 }
 
-// The last assistant message's text and stop reason from the session, for the
-// exit-3 diagnostic. Returns { text, stopReason } or undefined when nothing is
-// readable (e.g. the runtime was already disposed or no assistant message exists).
+// The last assistant message's text, stop reason, and error from the session,
+// for output and diagnostics. Returns { text, stopReason, errorMessage } or
+// undefined when nothing is readable (e.g. no assistant message exists).
 function lastAssistantMessage(session) {
   let messages;
   try {
@@ -87,10 +197,94 @@ function lastAssistantMessage(session) {
           break;
         }
       }
-      return { text, stopReason: m.stopReason };
+      return { text, stopReason: m.stopReason, errorMessage: m.errorMessage };
     }
   }
   return undefined;
+}
+
+// The one-shot session loop, replacing the SDK's runPrintMode text mode so a
+// completion gate can run between turns (runPrintMode disposes the runtime
+// when it returns and sends its `messages` unconditionally, back to back).
+// Mirrors runPrintMode's print-mode binding, signal cleanup, and text output
+// contract; the gate adds one forced delivery turn when the scan stopped
+// without products. Returns { errored, gated }.
+async function runScanTurns({ runtime, scanPrompt, repo, repoRoot }) {
+  const session = runtime.session;
+
+  // Same binding runPrintMode applies, so extensions see a non-interactive
+  // session and extension command contexts resolve.
+  await session.bindExtensions({
+    mode: "print",
+    commandContextActions: {
+      waitForIdle: () => session.waitForIdle(),
+      newSession: async (newSessionOptions) => runtime.newSession(newSessionOptions),
+      fork: async (entryId, forkOptions) => {
+        const result = await runtime.fork(entryId, forkOptions);
+        return { cancelled: result.cancelled };
+      },
+      navigateTree: async (targetId, navigateOptions) => {
+        const result = await session.navigateTree(targetId, {
+          summarize: navigateOptions?.summarize,
+          customInstructions: navigateOptions?.customInstructions,
+          replaceInstructions: navigateOptions?.replaceInstructions,
+          label: navigateOptions?.label,
+        });
+        return { cancelled: result.cancelled };
+      },
+      switchSession: async (sessionPath, switchOptions) => runtime.switchSession(sessionPath, switchOptions),
+      reload: async () => {
+        await session.reload();
+      },
+    },
+    onError: (err) => {
+      console.error(`Extension error (${err.extensionPath}): ${err.error}`);
+    },
+  });
+
+  // SIGTERM/SIGHUP cleanup, mirroring runPrintMode. The SDK's
+  // killTrackedDetachedChildren() is not exported (deep imports are blocked
+  // by the package exports map), so tracked detached children are not killed
+  // here; disposing the runtime tears down the session and its providers.
+  const signalCleanup = [];
+  const signals = ["SIGTERM"];
+  if (process.platform !== "win32") signals.push("SIGHUP");
+  for (const signal of signals) {
+    const handler = () => {
+      void runtime.dispose().finally(() => {
+        process.exit(signal === "SIGHUP" ? 129 : 143);
+      });
+    };
+    process.on(signal, handler);
+    signalCleanup.push(() => process.off(signal, handler));
+  }
+
+  let gated = false;
+  try {
+    await session.prompt(scanPrompt);
+    const afterScan = lastAssistantMessage(session);
+    if (afterScan && (afterScan.stopReason === "error" || afterScan.stopReason === "aborted")) {
+      return { errored: true, gated };
+    }
+
+    // Completion gate (issue #39): a clean stop without products is a
+    // compliance gap — either the recipe never ran (no run directory) or the
+    // delivery steps were skipped (run directory present). Force completion on
+    // the same session, which still holds the earlier turn's context.
+    const runDir = findRunDir(repo);
+    if (needsDeliveryGate({ productsPresent: productsPresent(repo) })) {
+      console.error(
+        runDir
+          ? "completion gate: the scan turn ended without report products — forcing the delivery pipeline"
+          : "completion gate: the scan turn never started the scan — forcing the recipe from step 4",
+      );
+      await session.prompt(buildGatePrompt({ repo, runDir, repoRoot }));
+      gated = true;
+    }
+    return { errored: false, gated };
+  } finally {
+    for (const cleanup of signalCleanup) cleanup();
+  }
 }
 
 function usageError() {
@@ -136,19 +330,36 @@ if (isMain) {
     `scan ${repo} at ${effort} effort, ${shape}, ` +
     "and I understand it may take a while and use a significant number of tokens";
 
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const { runtime } = await createAgentSessionRuntime();
   try {
-    const code = await runPrintMode(runtime, { mode: "text", initialMessage: prompt });
+    const { errored, gated } = await runScanTurns({
+      runtime,
+      scanPrompt: prompt,
+      repo,
+      repoRoot,
+    });
     const exitCode = mapOutcome({
-      errored: code !== 0,
+      errored,
       productsPresent: productsPresent(repo),
     });
-    if (code !== 0) console.error(`scan run failed with code ${code}`);
+
+    // Text-mode output contract (as runPrintMode): an errored/aborted final
+    // message goes to stderr with no stdout; otherwise the final assistant
+    // text goes to stdout.
+    const last = lastAssistantMessage(runtime.session);
+    if (last && (last.stopReason === "error" || last.stopReason === "aborted")) {
+      console.error(last.errorMessage || `Request ${last.stopReason}`);
+    } else if (last?.text) {
+      process.stdout.write(`${last.text}\n`);
+    }
+
     if (exitCode === 3) {
       console.error(
-        "aborted: the run stopped cleanly without producing results — an unattended gate could not be resolved",
+        gated
+          ? "aborted: the completion gate ran but the report products are still missing"
+          : "aborted: the run stopped cleanly without producing results — no scan run directory found (refused confirmation, or the scan never started)",
       );
-      const last = lastAssistantMessage(runtime.session);
       if (last) {
         const text = (last.text ?? "").trim().replace(/\s+/g, " ");
         console.error(
