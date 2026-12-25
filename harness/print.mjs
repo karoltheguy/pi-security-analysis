@@ -21,6 +21,10 @@
 // exactly once after a clean run (exit 0) with the SARIF product path as its
 // single argument. It never fires on exit 1 or 3, and its failure never
 // changes the exit code.
+// Progress: a scan runs unattended for minutes to tens of minutes, so by
+// default the run streams progress to stderr — tool starts/ends, the
+// assistant's streamed text, and a heartbeat every 60s — while stdout keeps
+// its final-text-only contract for CI. `--quiet` disables the stream.
 
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
@@ -29,7 +33,8 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createAgentSessionRuntime } from "./runtime.mjs";
 
-const USAGE = "usage: scan <repo> --effort <low|medium|high|max> [--scope <dirs>]";
+const USAGE =
+  "usage: scan <repo> --effort <low|medium|high|max> [--scope <dirs>] [--quiet]";
 const TIERS = ["low", "medium", "high", "max"];
 
 const PRODUCTS = ["PI-SECURITY-RESULTS.jsonl", "PI-SECURITY-RESULTS.sarif"];
@@ -203,14 +208,116 @@ function lastAssistantMessage(session) {
   return undefined;
 }
 
+// Progress reporter for headless runs (unit-testable): turns AgentSessionEvents
+// into human-readable lines on a write sink (stderr by default). Streams the
+// assistant's text deltas (throttled), notes every tool start/end, and emits a
+// heartbeat line every heartbeatMs so a long scan never looks abandoned.
+// stop() flushes buffered text and clears timers; safe to call twice.
+export function createProgressReporter({
+  write = (s) => process.stderr.write(s),
+  heartbeatMs = 60_000,
+  now = () => Date.now(),
+} = {}) {
+  const startedAt = now();
+  let lastActivity = "session start";
+  let lastActivityAt = startedAt;
+  let textBuffer = "";
+  let flushTimer = null;
+  let atLineStart = true;
+  let stopped = false;
+
+  const stamp = () => {
+    const d = new Date(now());
+    const p = (n) => String(n).padStart(2, "0");
+    return `[${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}]`;
+  };
+  const elapsed = () => {
+    const s = Math.max(0, Math.round((now() - startedAt) / 1000));
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+  };
+  const flushText = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!textBuffer) return;
+    write(textBuffer);
+    atLineStart = textBuffer.endsWith("\n");
+    textBuffer = "";
+  };
+  const emitLine = (line) => {
+    flushText();
+    if (!atLineStart) write("\n");
+    write(`${line}\n`);
+    atLineStart = true;
+  };
+  const note = (what) => {
+    lastActivity = what;
+    lastActivityAt = now();
+  };
+
+  const heartbeat = setInterval(() => {
+    if (stopped) return;
+    const idle = Math.round((now() - lastActivityAt) / 1000);
+    emitLine(
+      `${stamp()} … still running (${elapsed()} elapsed, last activity ${idle}s ago: ${lastActivity})`,
+    );
+  }, heartbeatMs);
+  if (typeof heartbeat.unref === "function") heartbeat.unref();
+
+  return {
+    handleEvent(event) {
+      if (stopped || !event) return;
+      switch (event.type) {
+        case "tool_execution_start":
+          note(`tool ${event.toolName} started`);
+          emitLine(`${stamp()} → ${event.toolName}`);
+          break;
+        case "tool_execution_end": {
+          note(`tool ${event.toolName} finished`);
+          const dur =
+            typeof event.durationMs === "number" ? ` (${(event.durationMs / 1000).toFixed(1)}s)` : "";
+          emitLine(`${stamp()} ${event.isError ? "✗" : "✓"} ${event.toolName}${dur}`);
+          break;
+        }
+        case "message_update": {
+          const e = event.assistantMessageEvent;
+          if (e && e.type === "text_delta" && typeof e.delta === "string" && e.delta) {
+            note("assistant text");
+            textBuffer += e.delta;
+            if (!flushTimer) {
+              flushTimer = setTimeout(flushText, 300);
+              if (typeof flushTimer.unref === "function") flushTimer.unref();
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(heartbeat);
+      flushText();
+      if (!atLineStart) write("\n");
+    },
+  };
+}
+
 // The one-shot session loop, replacing the SDK's runPrintMode text mode so a
 // completion gate can run between turns (runPrintMode disposes the runtime
 // when it returns and sends its `messages` unconditionally, back to back).
 // Mirrors runPrintMode's print-mode binding, signal cleanup, and text output
 // contract; the gate adds one forced delivery turn when the scan stopped
 // without products. Returns { errored, gated }.
-async function runScanTurns({ runtime, scanPrompt, repo, repoRoot }) {
+async function runScanTurns({ runtime, scanPrompt, repo, repoRoot, progress }) {
   const session = runtime.session;
+
+  // Progress streaming (dev-facing default): tool starts/ends, the assistant's
+  // streamed text, and a heartbeat on stderr. stdout stays final-text-only.
+  const unsubscribe = progress ? session.subscribe((event) => progress.handleEvent(event)) : () => {};
 
   // Same binding runPrintMode applies, so extensions see a non-interactive
   // session and extension command contexts resolve.
@@ -283,6 +390,8 @@ async function runScanTurns({ runtime, scanPrompt, repo, repoRoot }) {
     }
     return { errored: false, gated };
   } finally {
+    unsubscribe();
+    if (progress) progress.stop();
     for (const cleanup of signalCleanup) cleanup();
   }
 }
@@ -307,6 +416,7 @@ if (isMain) {
     options: {
       effort: { type: "string" },
       scope: { type: "string" },
+      quiet: { type: "boolean", default: false },
     },
     allowPositionals: true,
   });
@@ -331,6 +441,14 @@ if (isMain) {
     "and I understand it may take a while and use a significant number of tokens";
 
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const progress = values.quiet
+    ? undefined
+    : createProgressReporter({ write: (s) => process.stderr.write(s) });
+  if (progress) {
+    process.stderr.write(
+      "progress: streaming to stderr (tool calls, assistant text, heartbeat) — --quiet disables\n",
+    );
+  }
   const { runtime } = await createAgentSessionRuntime();
   try {
     const { errored, gated } = await runScanTurns({
@@ -338,6 +456,7 @@ if (isMain) {
       scanPrompt: prompt,
       repo,
       repoRoot,
+      progress,
     });
     const exitCode = mapOutcome({
       errored,
