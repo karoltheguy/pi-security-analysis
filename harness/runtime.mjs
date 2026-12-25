@@ -28,6 +28,14 @@ export async function createAgentSessionRuntime(options = {}) {
     services = await createAgentSessionServices({
       cwd,
       resourceLoaderOptions: {
+        // Hermetic boot: load ONLY the three resources this harness pins (the
+        // skill, the metrics extension, and pi-subagents) from the explicit
+        // paths below. Without noExtensions, Pi also discovers any globally
+        // installed copies of pi-security-analysis and pi-subagents from the
+        // agent dir, and their duplicate tool registrations (ask_user,
+        // subagent_*) collide at extension-load time. noExtensions:true keeps
+        // only the additionalExtensionPaths/additionalSkillPaths given here.
+        noExtensions: true,
         additionalSkillPaths: [repoRoot],
         additionalExtensionPaths: [metricsExtension, piSubagentsExtension],
       },
