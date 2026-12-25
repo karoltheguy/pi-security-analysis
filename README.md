@@ -98,6 +98,11 @@ For long-lived CI use the harness has an RPC mode (`node harness/cli.mjs rpc`) t
 
 Exit codes: 0 clean, 1 failure, 2 bad args, 3 refused (a clean stop without products).
 
+While a headless scan runs, progress streams to stderr — a timestamped line per
+tool start/end, the assistant's streamed text, and a heartbeat every 60s — so a
+long unattended run is never silent. stdout stays final-text-only for CI
+parsing; `--quiet` disables the stream.
+
 Products land in the unchanged `PI-SECURITY-<timestamp>/` directory: `PI-SECURITY-RESULTS.md`, `PI-SECURITY-RESULTS.jsonl`, `PI-SECURITY-RESULTS.sarif`, and `PI-SECURITY-REVISION-<sha12>.json`.
 
 To ship the SARIF log, set `PI_SECURITY_SARIF_UPLOAD` to a command. It runs once after a clean run (exit 0) with the SARIF path as its single argument; its failure never changes the exit code.

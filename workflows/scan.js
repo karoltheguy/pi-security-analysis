@@ -1100,6 +1100,119 @@ function adversarialStage(entry, note, counters) {
   });
 }
 
+// One candidate's panel pass: three verifier votes, then the adversarial stage.
+// A plain function returning a promise -- the harness rejects nested async
+// functions -- so callers observe it with top-level await or a .then chain.
+function panelEntryFor(candidate, note, counters, retrySet) {
+  return panelVotesFor(candidate, "panel", "Panel").then((votes) => {
+    const trueVotes = votes.filter((vote) => vote.verdict === "TRUE_POSITIVE").length;
+    const panel = { true: trueVotes, false: votes.length - trueVotes, voters: votes.length };
+    const entry = {
+      f: candidate,
+      panel: panel,
+      kept: panel.voters === 3 && panel.true >= 2,
+      continued: panel.voters < 3 && !retrySet.has(candidate.rank),
+      votes: votes,
+    };
+    return adversarialStage(entry, note, counters);
+  });
+}
+
+// Pure tally over the reviewed entries: severities, ids, casualty notes, chain state.
+function assemblePanel(reviewed, opts) {
+  const shard = opts.shard;
+  const idBase = opts.idBase;
+  const retrySet = opts.retrySet;
+  const unreviewedInput = opts.unreviewedInput;
+  const deferred = opts.deferred;
+  const counters = opts.counters;
+  const casualties = opts.casualties;
+  const note = opts.note;
+  const keptEntries = reviewed.filter((entry) => entry.kept);
+  for (const entry of keptEntries) {
+    const reported = entry.f.severity;
+    const median = medianSeverity(entry.votes);
+    if (median && (!isSeverity(reported) || severityRank[median] < severityRank[reported])) {
+      entry.f.severity = median;
+    }
+    entry.severity = { reported: reported, final: entry.f.severity };
+  }
+  keptEntries.sort((a, b) => (severityRank[a.f.severity] || 0) - (severityRank[b.f.severity] || 0) || (confidenceRank[a.f.confidence] || 0) - (confidenceRank[b.f.confidence] || 0));
+  const droppedEntries = reviewed.filter((entry) => !entry.kept);
+  let nextId = idBase;
+  for (const entry of keptEntries.concat(droppedEntries)) {
+    entry.f.id = "F" + nextId++;
+  }
+  for (const entry of unreviewedInput) {
+    entry.id = "F" + nextId++;
+  }
+  for (const entry of droppedEntries) {
+    if (entry.panel.voters !== 3) {
+      note(entry.f.cid, "panel incomplete (" + entry.panel.voters + "/3 voters returned), " + (entry.continued ? "handed to the next verification run" : "dropped without a verdict"));
+    }
+  }
+  const cidToId = new Map(reviewed.map((entry) => [entry.f.cid, entry.f.id]));
+  const casualtyNotes = casualties.map((entry) => (cidToId.get(entry.cid) || entry.cid) + ": " + entry.note);
+  for (const line of casualtyNotes) emit(String(line));
+  const severityLowered = keptEntries
+    .filter((entry) => entry.severity.final !== entry.severity.reported)
+    .map((entry) => entry.f.id + ": severity lowered from " + entry.severity.reported + " to " + entry.severity.final + " by the panel (confirming votes: " + verdictSeverities(entry.votes).join(", ") + ")");
+  for (const line of severityLowered) emit(String(line));
+  const rounds = {};
+  let panelVotesTotal = counters.votes;
+  for (const entry of reviewed) {
+    const round = { panel: entry.panel, candidate: entry.f.cid, votes: entry.votes };
+    if (entry.severity) round.severity = entry.severity;
+    if (entry.adversarial) round.adversarial = entry.adversarial;
+    if (entry.continued) round.continued = true;
+    rounds[entry.f.id] = round;
+    panelVotesTotal += entry.panel.voters;
+  }
+  for (const entry of unreviewedInput) {
+    rounds[entry.id] = { panel: { true: null, false: null, voters: 0 }, candidate: entry.cid, votes: [] };
+  }
+  const findings = keptEntries.map(({ f }) => ({
+    id: f.id,
+    title: f.title,
+    impact: f.impact || "",
+    file: f.file,
+    line: Number(f.line) || 0,
+    description: f.rationale,
+    exploit_scenario: f.exploitScenario || f.rationale,
+    preconditions: f.preconditions || [],
+    severity: f.severity,
+    confidence: f.confidence,
+    recommendation: f.recommendation || "",
+    cwe_id: f.cweId,
+    snippet: f.snippet || "",
+    symbol: f.symbol || "",
+  }));
+  const continuedFindings = reviewed.filter((entry) => entry.continued).map((entry) => entry.f);
+  const continuedRanks = new Set(continuedFindings.map((finding) => finding.rank));
+  const unreviewed = continuedFindings.concat(deferred).sort((a, b) => a.rank - b.rank);
+  const unreviewedRanks = unreviewed.map((finding) => finding.rank);
+  const retryRanksFinal = unreviewedRanks.filter((rank) => continuedRanks.has(rank) || retrySet.has(rank));
+  const retrySetFinal = new Set(retryRanksFinal);
+  const chainOut = {
+    shard: shard,
+    next_id: nextId,
+    pending: toRanges(unreviewedRanks.filter((rank) => !retrySetFinal.has(rank))),
+    retry: retryRanksFinal,
+  };
+  emit(String("verified: " + findings.length + " kept of " + reviewed.length + " reviewed (" + (unreviewed.length + unreviewedInput.length) + " unreviewed)"));
+  return {
+    findings: findings,
+    rounds: rounds,
+    panelVotes: panelVotesTotal,
+    casualties: casualtyNotes,
+    severityLowered: severityLowered,
+    chain: chainOut,
+    pending: unreviewed.map(candidateFields),
+    lostCids: unreviewedInput.map((entry) => entry.cid),
+    unreviewed: unreviewed.length + unreviewedInput.length,
+  };
+}
+
 function verifyPanel(candidates, shard, idBase, retrySet, lost) {
   const votesPerCandidate = effort === "max" ? 7 : 3;
   const budgetLeft = Math.min(candidates.length, Math.max(0, Math.floor((900 - agentCalls) / votesPerCandidate)));
@@ -1120,109 +1233,12 @@ function verifyPanel(candidates, shard, idBase, retrySet, lost) {
   function note(cid, text) {
     casualties.push({ cid: cid, note: text });
   }
-  // pipeline over the verified candidates: panel votes, then the adversarial pass
+  // Sequential chain for the continuation caller (a shard >= 2 verification run).
   let chain = Promise.resolve([]);
   for (const candidate of verified) {
-    chain = chain.then((acc) =>
-      panelVotesFor(candidate, "panel", "Panel").then((votes) => {
-        const trueVotes = votes.filter((vote) => vote.verdict === "TRUE_POSITIVE").length;
-        const panel = { true: trueVotes, false: votes.length - trueVotes, voters: votes.length };
-        const entry = {
-          f: candidate,
-          panel: panel,
-          kept: panel.voters === 3 && panel.true >= 2,
-          continued: panel.voters < 3 && !retrySet.has(candidate.rank),
-          votes: votes,
-        };
-        return adversarialStage(entry, note, counters).then((done) => acc.concat([done]));
-      })
-    );
+    chain = chain.then((acc) => panelEntryFor(candidate, note, counters, retrySet).then((done) => acc.concat([done])));
   }
-  return chain.then((reviewed) => {
-    const keptEntries = reviewed.filter((entry) => entry.kept);
-    for (const entry of keptEntries) {
-      const reported = entry.f.severity;
-      const median = medianSeverity(entry.votes);
-      if (median && (!isSeverity(reported) || severityRank[median] < severityRank[reported])) {
-        entry.f.severity = median;
-      }
-      entry.severity = { reported: reported, final: entry.f.severity };
-    }
-    keptEntries.sort((a, b) => (severityRank[a.f.severity] || 0) - (severityRank[b.f.severity] || 0) || (confidenceRank[a.f.confidence] || 0) - (confidenceRank[b.f.confidence] || 0));
-    const droppedEntries = reviewed.filter((entry) => !entry.kept);
-    let nextId = idBase;
-    for (const entry of keptEntries.concat(droppedEntries)) {
-      entry.f.id = "F" + nextId++;
-    }
-    for (const entry of unreviewedInput) {
-      entry.id = "F" + nextId++;
-    }
-    for (const entry of droppedEntries) {
-      if (entry.panel.voters !== 3) {
-        note(entry.f.cid, "panel incomplete (" + entry.panel.voters + "/3 voters returned), " + (entry.continued ? "handed to the next verification run" : "dropped without a verdict"));
-      }
-    }
-    const cidToId = new Map(reviewed.map((entry) => [entry.f.cid, entry.f.id]));
-    const casualtyNotes = casualties.map((entry) => (cidToId.get(entry.cid) || entry.cid) + ": " + entry.note);
-    for (const line of casualtyNotes) emit(String(line));
-    const severityLowered = keptEntries
-      .filter((entry) => entry.severity.final !== entry.severity.reported)
-      .map((entry) => entry.f.id + ": severity lowered from " + entry.severity.reported + " to " + entry.severity.final + " by the panel (confirming votes: " + verdictSeverities(entry.votes).join(", ") + ")");
-    for (const line of severityLowered) emit(String(line));
-    const rounds = {};
-    let panelVotesTotal = counters.votes;
-    for (const entry of reviewed) {
-      const round = { panel: entry.panel, candidate: entry.f.cid, votes: entry.votes };
-      if (entry.severity) round.severity = entry.severity;
-      if (entry.adversarial) round.adversarial = entry.adversarial;
-      if (entry.continued) round.continued = true;
-      rounds[entry.f.id] = round;
-      panelVotesTotal += entry.panel.voters;
-    }
-    for (const entry of unreviewedInput) {
-      rounds[entry.id] = { panel: { true: null, false: null, voters: 0 }, candidate: entry.cid, votes: [] };
-    }
-    const findings = keptEntries.map(({ f }) => ({
-      id: f.id,
-      title: f.title,
-      impact: f.impact || "",
-      file: f.file,
-      line: Number(f.line) || 0,
-      description: f.rationale,
-      exploit_scenario: f.exploitScenario || f.rationale,
-      preconditions: f.preconditions || [],
-      severity: f.severity,
-      confidence: f.confidence,
-      recommendation: f.recommendation || "",
-      cwe_id: f.cweId,
-      snippet: f.snippet || "",
-      symbol: f.symbol || "",
-    }));
-    const continuedFindings = reviewed.filter((entry) => entry.continued).map((entry) => entry.f);
-    const continuedRanks = new Set(continuedFindings.map((finding) => finding.rank));
-    const unreviewed = continuedFindings.concat(deferred).sort((a, b) => a.rank - b.rank);
-    const unreviewedRanks = unreviewed.map((finding) => finding.rank);
-    const retryRanksFinal = unreviewedRanks.filter((rank) => continuedRanks.has(rank) || retrySet.has(rank));
-    const retrySetFinal = new Set(retryRanksFinal);
-    const chainOut = {
-      shard: shard,
-      next_id: nextId,
-      pending: toRanges(unreviewedRanks.filter((rank) => !retrySetFinal.has(rank))),
-      retry: retryRanksFinal,
-    };
-    emit(String("verified: " + findings.length + " kept of " + reviewed.length + " reviewed (" + (unreviewed.length + unreviewedInput.length) + " unreviewed)"));
-    return {
-      findings: findings,
-      rounds: rounds,
-      panelVotes: panelVotesTotal,
-      casualties: casualtyNotes,
-      severityLowered: severityLowered,
-      chain: chainOut,
-      pending: unreviewed.map(candidateFields),
-      lostCids: unreviewedInput.map((entry) => entry.cid),
-      unreviewed: unreviewed.length + unreviewedInput.length,
-    };
-  });
+  return chain.then((reviewed) => assemblePanel(reviewed, { shard: shard, idBase: idBase, retrySet: retrySet, unreviewedInput: unreviewedInput, deferred: deferred, counters: counters, casualties: casualties, note: note }));
 }
 
 // --- first verification run --------------------------------------------------
@@ -1233,7 +1249,37 @@ candidates.forEach((candidate, index) => {
   candidate.rank = index + 1;
 });
 emit(String("candidates: " + rawFindings.length + " raw -> " + candidates.length + " deduplicated"));
-const panel = await verifyPanel(candidates, 1, 1, new Set(), []);
+// The first verification run awaits each candidate's panel pass at the top level:
+// a .then chain seeded with a plain promise loses the harness's per-launch
+// observation tracking, and the run then completes with its panel launches
+// flagged "unawaited" even though every vote returned.
+const firstVotesPerCandidate = effort === "max" ? 7 : 3;
+const firstBudgetLeft = Math.min(candidates.length, Math.max(0, Math.floor((900 - agentCalls) / firstVotesPerCandidate)));
+const firstVerified = candidates.slice(0, firstBudgetLeft);
+const firstDeferred = candidates.slice(firstBudgetLeft);
+const firstCounters = { votes: 0 };
+const firstCasualties = [];
+const firstNote = (cid, text) => firstCasualties.push({ cid: cid, note: text });
+emit(String("phase: Panel"));
+emit(String("Panel: adversarially verifying " + firstVerified.length + " candidate(s) with " + 3 * firstVerified.length + " independent verifier vote(s) (3 per candidate)."));
+if (firstDeferred.length > 0) {
+  emit(String(firstDeferred.length + " candidate(s) are handed to the next verification run"));
+}
+const firstReviewed = [];
+for (const candidate of firstVerified) {
+  const votes = await panelVotesFor(candidate, "panel", "Panel");
+  const trueVotes = votes.filter((vote) => vote.verdict === "TRUE_POSITIVE").length;
+  const panelTally = { true: trueVotes, false: votes.length - trueVotes, voters: votes.length };
+  const entry = {
+    f: candidate,
+    panel: panelTally,
+    kept: panelTally.voters === 3 && panelTally.true >= 2,
+    continued: panelTally.voters < 3,
+    votes: votes,
+  };
+  firstReviewed.push(await adversarialStage(entry, firstNote, firstCounters));
+}
+const panel = assemblePanel(firstReviewed, { shard: 1, idBase: 1, retrySet: new Set(), unreviewedInput: [], deferred: firstDeferred, counters: firstCounters, casualties: firstCasualties, note: firstNote });
 const votesSummary = {
   provenance: PROVENANCE,
   candidates: rawFindings.length,

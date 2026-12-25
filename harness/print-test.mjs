@@ -2,9 +2,10 @@
 // Spawns `node cli.mjs scan <fixture-repo> --effort low` against a temporary
 // fixture git repo and asserts the exit code and the PI-SECURITY-* product
 // directory contents; also checks the bad-args path (exit 2 + usage on
-// stderr), the refused-outcome mapping (mapOutcome: 3/0/1), and the issue-#39
+// stderr), the refused-outcome mapping (mapOutcome: 3/0/1), the issue-#39
 // completion-gate helpers (findProductDir/productsPresent/findRunDir with
-// stale directories, needsDeliveryGate, buildGatePrompt).
+// stale directories, needsDeliveryGate, buildGatePrompt), and the progress
+// reporter (createProgressReporter: tool lines, streamed text, heartbeat).
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -12,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { mapOutcome, findProductDir, productsPresent, findRunDir, needsDeliveryGate, buildGatePrompt } from "./print.mjs";
+import { mapOutcome, findProductDir, productsPresent, findRunDir, needsDeliveryGate, buildGatePrompt, createProgressReporter } from "./print.mjs";
 
 const harnessDir = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.join(harnessDir, "cli.mjs");
@@ -70,6 +71,44 @@ failed = !report(
   "mapOutcome: error → 1",
   mapOutcome({ errored: true, productsPresent: false }) === 1,
 ) || failed;
+
+// --- progress-reporter unit checks (headless streaming) ---
+{
+  const lines = [];
+  const write = (s) => lines.push(s);
+  let t = 1_000_000;
+  const now = () => t;
+  const reporter = createProgressReporter({ write, heartbeatMs: 1000, now });
+
+  reporter.handleEvent({ type: "tool_execution_start", toolName: "Workflow" });
+  reporter.handleEvent({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "Scanning the repository\n" },
+  });
+  reporter.handleEvent({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "at low effort." },
+  });
+  reporter.handleEvent({ type: "tool_execution_end", toolName: "Workflow", isError: false, durationMs: 2500 });
+  reporter.handleEvent({ type: "tool_execution_end", toolName: "Bash", isError: true });
+  reporter.stop();
+  const out = lines.join("");
+
+  failed = !report("progress: tool start line names the tool", out.includes("→ Workflow")) || failed;
+  failed = !report("progress: streamed assistant text appears", out.includes("Scanning the repository")) || failed;
+  failed = !report("progress: tool end line carries the duration", out.includes("✓ Workflow (2.5s)")) || failed;
+  failed = !report("progress: failed tool marked with ✗", out.includes("✗ Bash")) || failed;
+  failed = !report("progress: stop() flushes buffered text", out.includes("at low effort.")) || failed;
+  failed = !report("progress: every tool line starts on its own line", /^\[\d{2}:\d{2}:\d{2}\] /m.test(out)) || failed;
+
+  // Heartbeat fires while the scan is idle (short real interval; the
+  // reporter's own clock stays fake).
+  const hb = [];
+  const hbReporter = createProgressReporter({ write: (s) => hb.push(s), heartbeatMs: 20, now: () => 1500 });
+  await new Promise((r) => setTimeout(r, 80)); // let the interval tick fire
+  hbReporter.stop();
+  failed = !report("progress: heartbeat line reports elapsed and last activity", hb.join("").includes("still running")) || failed;
+}
 
 // --- completion-gate helper unit checks (issue #39) ---
 {
