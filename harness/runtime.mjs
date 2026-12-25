@@ -13,9 +13,25 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
+
+// The harness boots headless (noExtensions:true), so no MCP-support extension is
+// loaded. The litellm provider registers an MCP server at load time and throws
+// "no loaded extension connects MCP servers" when it cannot. A scan only needs
+// the model plus Pi's core tools, not litellm's MCP feature surface, so disable
+// that registration here. Set before any session is created so the provider
+// reads it while resolving its feature flags.
+process.env.LITELLM_ENABLE_MCP = "0";
+
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const metricsExtension = `${repoRoot}/extensions/pi-security-analysis.mjs`;
 const piSubagentsExtension = require.resolve("pi-subagents");
+// The model provider. noExtensions:true skips *discovered* extensions, which
+// includes the globally-installed provider package (pi-provider-litellm), so a
+// headless scan would otherwise fail with "No API key found for the selected
+// model". Add it explicitly so the pinned skill/subagents stay hermetic while
+// the session can still reach the configured model. Resolves from the user-scope
+// install (no network); degrades to a skipped resource if it is not installed.
+const modelProvider = "npm:pi-provider-litellm";
 
 /**
  * Boot a session runtime with all three resources loaded.
@@ -37,7 +53,7 @@ export async function createAgentSessionRuntime(options = {}) {
         // only the additionalExtensionPaths/additionalSkillPaths given here.
         noExtensions: true,
         additionalSkillPaths: [repoRoot],
-        additionalExtensionPaths: [metricsExtension, piSubagentsExtension],
+        additionalExtensionPaths: [metricsExtension, piSubagentsExtension, modelProvider],
       },
     });
     return {
