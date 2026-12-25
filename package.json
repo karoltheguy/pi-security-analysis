@@ -42,7 +42,8 @@
   },
   "scripts": {
     "postinstall": "node scripts/fix-brace-expansion.mjs",
-    "test": "node --test \"test/*.test.mjs\""
+    "test": "node --test \"test/*.test.mjs\"",
+    "postversion": "git push --atomic --follow-tags"
   },
   "allowScripts": {
     "@google/genai@2.21.0": true,
