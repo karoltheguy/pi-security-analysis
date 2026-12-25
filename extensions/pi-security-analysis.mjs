@@ -472,10 +472,22 @@ export default function (pi) {
         definition: {
           name: "pi-security-analysis.scan",
           version: 1,
-          resolve: () =>
-            script === null
-              ? { error: "workflows/scan.js is not available in this installation" }
-              : { script },
+          resolve: (args) => {
+            if (script === null) {
+              return { error: "workflows/scan.js is not available in this installation" };
+            }
+            // A named-resource launch never receives the caller's args through
+            // the runner (pi-subagents forwards args only on the file/script
+            // channel); resolve() is the only place args can enter a named
+            // launch, so bake them into the script as a literal that scan.js
+            // falls back to. The core has already deep-copied and size-bounded
+            // the args (plain JSON, 16 KiB, bounded nesting); scan.js does the
+            // semantic validation, so an unsupported field behaves here exactly
+            // as it does on the file channel.
+            return {
+              script: `const piSecurityScanArgs = ${JSON.stringify(args ?? {})};\n${script}`,
+            };
+          },
         },
       });
     } catch (err) {

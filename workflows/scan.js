@@ -21,6 +21,21 @@ const NEXT_MSG = "Run save_result.py on this workflow's output file and the run 
 
 // --- args -----------------------------------------------------------------
 
+// Named-resource launches never receive the caller's args through the runner:
+// pi-subagents forwards args only on the file/script channel, and on the
+// named channel the script sees `args = {}`. The workflow resource resolver
+// (extensions/pi-security-analysis.mjs) bakes the args into the script as
+// `piSecurityScanArgs` — the only channel a named launch has for them — so
+// take the baked args whenever the runner supplied none. scan.js remains the
+// single place that validates the scan settings, on either channel.
+if (
+  (args == null || (typeof args === "object" && !Array.isArray(args) && Object.keys(args).length === 0)) &&
+  typeof piSecurityScanArgs !== "undefined" &&
+  piSecurityScanArgs != null
+) {
+  args = piSecurityScanArgs;
+}
+
 let argsWereUnparseable = false;
 if (typeof args === "string") {
   try {
