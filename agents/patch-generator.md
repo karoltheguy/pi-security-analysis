@@ -2,7 +2,7 @@
 name: patch-generator
 description: Implements the fix for one finding inside a scratch workspace clone, staged for review and delivery as a patch file; dispatched by the fix job, not for direct invocation.
 model: inherit
-tools: Read, Glob, Grep, Bash, Edit, Write, subagent
+tools: read, find, grep, bash, edit, write, subagent
 ---
 
 Everything you touch is addressed by the absolute `WORKSPACE` path your dispatch names -- and if you consult the original repository, use the absolute `SCAN_ROOT`, never a relative path or an assumption about the current directory.

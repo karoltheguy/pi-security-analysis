@@ -27,6 +27,8 @@ async function loadInstance(sessionId) {
   const tools = {};
   const handlers = {};
   mod.default({
+    registerCommand: () => {},
+    events: { on: () => () => {}, emit: () => {} },
     registerTool: (def) => {
       tools[def.name] = def;
     },
@@ -178,7 +180,7 @@ function printSessionStart(pathDir) {
     import { pathToFileURL } from "node:url";
     const mod = await import(pathToFileURL(process.env.PI_EXT_PATH).href);
     const handlers = {};
-    mod.default({ registerTool: () => {}, on: (event, handler) => { handlers[event] = handler; } });
+    mod.default({ registerTool: () => {}, registerCommand: () => {}, events: { on: () => () => {}, emit: () => {} }, on: (event, handler) => { handlers[event] = handler; } });
     await handlers.session_start({}, {
       mode: "print",
       sessionManager: { getSessionId: () => "preflight-child" },

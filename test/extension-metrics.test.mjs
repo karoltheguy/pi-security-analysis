@@ -37,6 +37,8 @@ async function loadInstance() {
   const handlers = {};
   mod.default({
     registerTool: () => {},
+    registerCommand: () => {},
+    events: { on: () => () => {}, emit: () => {} },
     on: (event, handler) => {
       handlers[event] = handler;
     },

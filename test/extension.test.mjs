@@ -7,6 +7,8 @@ test("registers the scan workflow on session_start", async () => {
   const handlers = {};
   const pi = {
     registerTool: () => {},
+    registerCommand: () => {},
+    events: { on: () => () => {}, emit: () => {} },
     on: (event, handler) => {
       handlers[event] = handler;
     },
@@ -45,6 +47,8 @@ test("resolve() bakes the caller's args into the script", async () => {
   const handlers = {};
   const pi = {
     registerTool: () => {},
+    registerCommand: () => {},
+    events: { on: () => () => {}, emit: () => {} },
     on: (event, handler) => {
       handlers[event] = handler;
     },

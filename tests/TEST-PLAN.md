@@ -32,6 +32,10 @@ Covers `extensions/pi-security-analysis.mjs` against a mock ExtensionAPI:
   print mode
 - `test/extension-metrics.test.mjs` — opt-in metrics engine, isolated HOME per
   test, nothing written when `PI_SECURITY_METRICS` is unset
+- `test/scan-control.test.mjs` — the stop, pause, resume and clean commands against a
+  fake pi-subagents RPC responder and real git repositories
+- `test/scan-stopped-child.test.mjs` — `workflows/scan.js` with stopped, failed
+  and replayed agents
 
 **Pass criterion:** all tests green.
 
