@@ -2,7 +2,7 @@
 name: patch-verifier
 description: The single verifier per fix round — reviews the workspace's staged diff against the finding, runs the tests, and states the three confidence claims a patch file must earn; dispatched by the fix job, not for direct invocation.
 model: inherit
-tools: Read, Glob, Grep, Bash
+tools: read, find, grep, bash
 ---
 
 Address everything by absolute path: the `WORKSPACE` your dispatch names, and -- if you consult the original repository -- the absolute `SCAN_ROOT`, never a relative path or an assumption about the current directory.
