@@ -35,6 +35,9 @@ if (
 ) {
   args = piSecurityScanArgs;
 }
+// A resumed scan also gets the answers its agents gave before the pause, by
+// agent key (see answerKey).
+const replayAnswers = typeof piSecurityScanReplay !== "undefined" && piSecurityScanReplay ? piSecurityScanReplay : {};
 
 let argsWereUnparseable = false;
 if (typeof args === "string") {
@@ -101,6 +104,19 @@ function truncate(text, limit) {
 function runKey(text) {
   const flat = String(text).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 128);
   return /^[A-Za-z0-9]/.test(flat) ? flat : "k-" + flat;
+}
+
+// An agent's run key: its label, plus a digest of the label and the exact task.
+// A saved answer is found by this key, so it is only ever reused for the very
+// same assignment -- a verifier's vote for the very same finding, even though
+// candidate numbers shift when the set of findings does.
+function answerKey(label, task) {
+  const text = label + "\n" + task;
+  let digest = "";
+  for (let seed = 0; seed < 4; seed++) {
+    digest += Math.floor(hash01(seed + ":" + text + ":" + seed) * 4294967296).toString(16).padStart(8, "0");
+  }
+  return runKey(label).slice(0, 95) + "-" + digest;
 }
 
 function truncateJson(value) {
@@ -547,6 +563,7 @@ function hash01(text) {
 }
 
 const REFUSED = Object.freeze({ refused: true });
+const STOPPED = Object.freeze({ stopped: true });
 let agentCalls = 0;
 let budgetSpent = false;
 let dispatchRefusals = 0;
@@ -564,8 +581,31 @@ function markBudgetSpent(extraRefusals) {
   dispatchRefusals += extraRefusals;
 }
 
+// A child that failed or was stopped still resolves, with its error text as
+// `output`. That text is not an answer: read as one, it would count a dead
+// researcher as returned and a dead verifier as a FALSE_POSITIVE vote.
 function unwrapResult(result) {
-  return result && result.structuredOutput !== undefined ? result.structuredOutput : result && result.output;
+  if (!result || result.ok === false || result.stopped) return null;
+  return result.structuredOutput !== undefined ? result.structuredOutput : result.output;
+}
+
+let replayedCount = 0;
+function replayed(key) {
+  if (!Object.prototype.hasOwnProperty.call(replayAnswers, key)) return null;
+  replayedCount += 1;
+  return replayAnswers[key];
+}
+
+// runs.all for { label, agent, task, outputSchema } items, less those with a
+// saved answer. Resolves to the answers in order, null for a lost agent.
+function askAll(items) {
+  const answers = items.map((item) => replayed(answerKey(item.label, item.task)));
+  const missing = items.filter((_, index) => answers[index] === null);
+  if (missing.length === 0) return Promise.resolve(answers);
+  return runs.all(missing.map((item) => ({ key: answerKey(item.label, item.task), ...item }))).then((raw) => {
+    let next = 0;
+    return answers.map((answer) => (answer === null ? unwrapResult(raw[next++]) : answer));
+  });
 }
 
 function oneShot(label, agentName, task, outputSchema) {
@@ -575,8 +615,8 @@ function oneShot(label, agentName, task, outputSchema) {
   }
   agentCalls += 1;
   if (typeof runs === "undefined" || !runs) return Promise.resolve(null);
-  return runs.run(runKey(label), { agent: agentName, task: task, outputSchema: outputSchema, label: label })
-    .then(unwrapResult)
+  return runs.run(answerKey(label, task), { agent: agentName, task: task, outputSchema: outputSchema, label: label })
+    .then((result) => (result && result.stopped ? STOPPED : unwrapResult(result)))
     .catch((err) => {
       const message = String((err && err.message) || err);
       if (!seenDispatchErrors.has(message)) {
@@ -588,6 +628,11 @@ function oneShot(label, agentName, task, outputSchema) {
 }
 
 function dispatch(label, agentName, task, outputSchema) {
+  const labels = [label].concat(BACKOFF_STAGES.map((_, stage) => label + ":retry" + (stage + 1)));
+  for (const earlier of labels) {
+    const answer = replayed(answerKey(earlier, task));
+    if (answer !== null) return Promise.resolve(answer);
+  }
   let result = oneShot(label, agentName, task, outputSchema);
   for (let stage = 0; stage < BACKOFF_STAGES.length; stage++) {
     const retryLabel = label + ":retry" + (stage + 1);
@@ -598,7 +643,11 @@ function dispatch(label, agentName, task, outputSchema) {
       return delay(backoff).then(() => oneShot(retryLabel, agentName, task, outputSchema));
     });
   }
-  return result.then((value) => (value === REFUSED ? null : value));
+  return result.then((value) => {
+    // Someone stopped this agent on purpose, so it is lost, not retried.
+    if (value === STOPPED) emit(String(label + ": stopped — not retried; the scan goes on without it (/pi-security-stop cancels the whole scan)"));
+    return value === REFUSED || value === STOPPED ? null : value;
+  });
 }
 
 function pathsOf(entries) {
@@ -686,6 +735,7 @@ if (isVerify) {
       adversarialCasualties: panel.casualties,
       severityLowered: panel.severityLowered,
       continued: panel.pending.length,
+      pauses: args.resume || 0,
     },
     pending: panel.pending,
     runDir: runDir,
@@ -879,14 +929,12 @@ function researchStage({ component, model }) {
     }
   }
   const items = cells.map((cell) => ({
-    key: runKey("research:" + component.name + ":" + cell.key + (researchersPerCell > 1 ? ":" + cell.n : "")),
     agent: "scan-researcher",
     task: `Hunt for vulnerabilities in one component, through one category lens.\n\n<untrusted-component>\nname: ${ze(component.name)}\npaths: ${ze((component.paths || []).join(", "))}\nlanguage: ${ze(component.language)}\n</untrusted-component>\n\nCATEGORY LENS: ${cell.lens}\n\n${scopePrompt}${scopeNote}${focusNote}\n${model ? `\nThreat model for this component (produced by an earlier pass — verify\nanything you rely on):\n<untrusted-threat-model>\nentry points: ${ze((model.entryPoints || []).join(" | "))}\nsinks: ${ze((model.sinks || []).join(" | "))}\nassumptions: ${ze((model.assumptions || []).join(" | "))}\nread these in full: ${ze((model.hotFiles || []).join(" | "))}\n</untrusted-threat-model>` : ""}\n\nReport only vulnerabilities in your category lens. Anchor each on the exact sink\nline, quote that line in snippet, name the enclosing function in symbol, and give\nthe weakness's single most specific CWE id in cweId (a Base or Class the CWE\ncatalog allows for mapping, never a Pillar).\nReturn an empty findings array if there is nothing real — that is a normal\nresult and far better than a padded one.${coverageRequired ? "\nAccount for your reading in coverage: filesRead names each file (files, not\ndirectories) of the component you read to a conclusion; notReached names every\nfile or directory of it you did not, with where your reading stopped or, for\ncode you left as background, saying so. A file you skimmed is not reached." : ""}${FENCE_NOTE}`,
     outputSchema: coverageRequired ? researchWithCoverageSchema : researchSchema,
     label: "research:" + component.name + ":" + cell.key + (researchersPerCell > 1 ? ":" + cell.n : ""),
   }));
-  return runs.all(items).then((raw) => {
-    const results = raw.map(unwrapResult);
+  return askAll(items).then((results) => {
     researchersDispatched += cells.length;
     const returned = results.filter(Boolean);
     researchersReturned += returned.length;
@@ -935,13 +983,12 @@ if (sweepPassList.length > 0) {
   emit(String("Sweep: " + sweepPassList.length + " gap-fill pass(es) over what the component review did not cover" + (secretsSweep ? ", including a secrets pass that keeps fixtures in scope." : ".")));
 }
 const sweepItems = sweepPassList.map((pass) => ({
-  key: runKey(pass.label),
   agent: "scan-researcher",
   task: `Gap-fill pass over the repository at ${scanRoot}.\n\n${scopePrompt}${scopeNote}${pass.focusAware ? focusNote : ""}\n\n${pass.label === "sweep:secrets" ? pass.ask : "A component-by-component review already covered these paths:\n<untrusted-covered-paths>" + ze(coveredPaths) + "</untrusted-covered-paths>\n\nYour job is what that missed. " + pass.ask}\n\nAnchor every finding on its exact sink line. Empty is a fine answer.${FENCE_NOTE}`,
   outputSchema: researchSchema,
   label: pass.label,
 }));
-const sweepResults = (await runs.all(sweepItems)).map(unwrapResult);
+const sweepResults = await askAll(sweepItems);
 researchersDispatched += sweepPassList.length;
 researchersReturned += sweepResults.filter(Boolean).length;
 if (researchersReturned < researchersDispatched) {
@@ -985,6 +1032,8 @@ for (const finding of rankedFindings) {
 }
 let candidates = Array.from(dedupedMap.values());
 
+if (args.resume) emit(String("resumed after pause " + args.resume + ": " + replayedCount + " research answer(s) reused"));
+
 // --- adversarial panel -------------------------------------------------------
 
 function verifierPrompt(finding, lens) {
@@ -1001,14 +1050,13 @@ function panelVotesFor(finding, stage, phaseName) {
     return Promise.resolve([]);
   }
   const items = Array.from({ length: 3 }, (_, index) => ({
-    key: runKey(stage + ":" + finding.cid + ":v" + (index + 1)),
     agent: "scan-verifier",
     task: verifierPrompt(finding, VERIFIER_LENSES[index % VERIFIER_LENSES.length]),
     outputSchema: verdictSchema,
     label: stage + ":" + finding.cid + ":v" + (index + 1),
   }));
-  return runs.all(items).then((raw) =>
-    raw.map((result, index) => (unwrapResult(result) ? toVote(unwrapResult(result), stage, VERIFIER_LENSES[index % VERIFIER_LENSES.length]) : null))
+  return askAll(items).then((votes) =>
+    votes.map((vote, index) => (vote ? toVote(vote, stage, VERIFIER_LENSES[index % VERIFIER_LENSES.length]) : null))
       .filter(Boolean)
   );
 }
@@ -1333,6 +1381,7 @@ return {
     continued: panel.pending.length,
     lostCandidates: panel.lostCids,
     verificationRun: 1,
+    pauses: args.resume || 0,
   },
   pending: panel.pending,
   runDir: runDir,

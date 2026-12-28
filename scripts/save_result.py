@@ -287,6 +287,44 @@ def report_order(finding: JsonMap) -> tuple[int, int]:
     )
 
 
+def merged_rounds(scan: Records, run: Records) -> JsonMap:
+    """The scan's panel rounds with the run's added, less those the run took over."""
+    scan_rounds, run_rounds = scan.votes.get("rounds"), run.votes.get("rounds")
+    if not is_map(scan_rounds) or not is_map(run_rounds):
+        msg = "'rounds' is not an object"
+        raise CannotContinueError(msg)
+    repanelled = {r.get("candidate") for r in run_rounds.values() if is_map(r)}
+    rounds = {
+        rid: r
+        for rid, r in scan_rounds.items()
+        if not (is_map(r) and r.get("continued") is True and r.get("candidate") in repanelled)
+    }
+    if rounds.keys() & run_rounds.keys():
+        msg = "the run reuses a round id the scan already has"
+        raise CannotContinueError(msg)
+    return {**rounds, **run_rounds}
+
+
+def merged_coverage(scan: Records, run: Records) -> JsonMap:
+    """The scan's coverage with the run's tallies added, once per run."""
+    if scan.coverage.get("verificationRun") == run.chain["shard"]:
+        return scan.coverage
+    return {
+        **scan.coverage,
+        "adversarialCasualties": texts(scan.coverage, "adversarialCasualties")
+        + texts(run.coverage, "adversarialCasualties"),
+        "lostCandidates": texts(scan.coverage, "lostCandidates")
+        + texts(run.coverage, "lostCandidates"),
+        "severityLowered": texts(scan.coverage, "severityLowered")
+        + texts(run.coverage, "severityLowered"),
+        "dispatchRefusals": count(scan.coverage, "dispatchRefusals")
+        + count(run.coverage, "dispatchRefusals"),
+        "continued": run.coverage.get("continued"),
+        "verificationRun": run.chain["shard"],
+        "pauses": max(scan.coverage.get("pauses") or 0, run.coverage.get("pauses") or 0),
+    }
+
+
 def merged(scan: Records, run: Records) -> Records:
     """The scan's records with one further verification run folded in."""
     handed = pending_ranks(scan.chain)
@@ -309,47 +347,16 @@ def merged(scan: Records, run: Records) -> Records:
         msg = "the run reuses a finding id the scan already has"
         raise CannotContinueError(msg)
 
-    scan_rounds, run_rounds = scan.votes.get("rounds"), run.votes.get("rounds")
-    if not is_map(scan_rounds) or not is_map(run_rounds):
-        msg = "'rounds' is not an object"
-        raise CannotContinueError(msg)
-    repanelled = {r.get("candidate") for r in run_rounds.values() if is_map(r)}
-    rounds = {
-        rid: r
-        for rid, r in scan_rounds.items()
-        if not (is_map(r) and r.get("continued") is True and r.get("candidate") in repanelled)
-    }
-    if rounds.keys() & run_rounds.keys():
-        msg = "the run reuses a round id the scan already has"
-        raise CannotContinueError(msg)
-
     votes = {
         **scan.votes,
         "panel_votes": count(scan.votes, "panel_votes") + count(run.votes, "panel_votes"),
         "unreviewed_candidate_sites": count(scan.votes, "unreviewed_candidate_sites")
         - len(handed)
         + count(run.votes, "unreviewed_candidate_sites"),
-        "rounds": {**rounds, **run_rounds},
+        "rounds": merged_rounds(scan, run),
         "chain": run.chain,
     }
-    coverage = (
-        scan.coverage
-        if scan.coverage.get("verificationRun") == run.chain["shard"]
-        else {
-            **scan.coverage,
-            "adversarialCasualties": texts(scan.coverage, "adversarialCasualties")
-            + texts(run.coverage, "adversarialCasualties"),
-            "lostCandidates": texts(scan.coverage, "lostCandidates")
-            + texts(run.coverage, "lostCandidates"),
-            "severityLowered": texts(scan.coverage, "severityLowered")
-            + texts(run.coverage, "severityLowered"),
-            "dispatchRefusals": count(scan.coverage, "dispatchRefusals")
-            + count(run.coverage, "dispatchRefusals"),
-            "continued": run.coverage.get("continued"),
-            "verificationRun": run.chain["shard"],
-        }
-    )
-    return Records(sorted(findings, key=report_order), votes, coverage, run.chain)
+    return Records(sorted(findings, key=report_order), votes, merged_coverage(scan, run), run.chain)
 
 
 def write_json(run_dir: Path, name: str, value: object, indent: int = 2) -> None:

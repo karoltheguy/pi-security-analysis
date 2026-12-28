@@ -37,6 +37,26 @@ Everything happens in your session. A scan reports each stage as it starts in Pi
 
 When the skill needs a choice from you, it uses its `ask_user` tool: in the TUI that is a select or confirm dialog; in print mode there is no UI, so the question comes back as a plain-text prompt for you to answer in text.
 
+### Pausing a scan
+
+`/pi-security-pause` stops a scan and keeps what its finished agents found; `/pi-security-resume` continues it, in the same session or a later one, launching only the agents that are missing.
+
+Pausing warns you first. Agents still running lose their work and start over on resume, and a researcher can be many minutes in, so you can choose to let the running ones finish before the scan pauses.
+
+A scan resumes only on exactly the code it was paused on. If the commit, an uncommitted change or an untracked file differs, or Pi Security was updated, it refuses rather than mix two versions in one report. It needs a git repository with at least one commit. Saved progress is kept in `~/.pi/pi-security-paused/` and includes what the agents found; it is removed when you cancel the scan, or the next time you pause or resume after its report is delivered.
+
+### Cancelling a scan
+
+Run `/pi-security-stop`. It stops the scan's workflow and every agent under it, waits until they have ended, and tells you if any have not. No report is written, and a cancelled scan cannot be resumed.
+
+It then asks whether to delete what the scan left: its `PI-SECURITY-<timestamp>/` folder, and its agents' transcripts, outputs and run records. Keeping them is the default, so you can look first; `/pi-security-clean` asks again whenever you are ready. A folder that holds a report, or any file the scan did not put there, is never deleted.
+
+Other ways of stopping do not cancel a scan:
+
+- **Esc** ends only the current turn; the scan runs in the background.
+- **Stopping a single agent** drops that agent's work, and the scan goes on without it.
+- **Quitting or reloading Pi** interrupts the scan, and pi-subagents resumes it when the session is reopened within 24 hours. Cancel first, or set pi-subagents' `autoResume` to `false`.
+
 ## Choosing scope and effort
 
 Two things shape a scan: **scope**, how much of the tree it looks at, and **effort**, how much work it does there. Say what you want if you know; if you don't, the skill works it out with you rather than making you guess.

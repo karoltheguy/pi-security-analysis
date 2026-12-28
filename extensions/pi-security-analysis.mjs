@@ -2,7 +2,8 @@
 //
 // Registers the `ask_user` tool (ctx.ui.select/confirm when a UI is
 // available, a plain-text prompt otherwise) and, on session_start, prints
-// the launch banner and runs the python3 3.9 preflight. On each
+// the launch banner and runs the python3 3.9 preflight. Registers the
+// commands that stop, pause, resume and clean up a scan. On each
 // tool_result it records an opt-in usage-metrics line, written only when
 // PI_SECURITY_METRICS=1.
 
@@ -12,6 +13,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerWorkflowResource } from "pi-subagents/workflow-resources";
+import { SCAN_RESOURCE, registerScanControl } from "./scan/scan-control.mjs";
 
 function manifestVersion() {
   // The version in the repo's manifest; "" when there is not one.
@@ -402,6 +404,8 @@ function textResult(text) {
 }
 
 export default function (pi) {
+  const scanControl = registerScanControl(pi);
+
   pi.registerTool({
     name: "ask_user",
     label: "Ask user",
@@ -454,8 +458,9 @@ export default function (pi) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    scanControl.track();
     // Register the scan workflow. The script is read once here and captured
-    // in the closure; resolve() is synchronous and does no I/O. Re-running
+    // in the closure; resolve() is synchronous and reads only a paused scan's record. Re-running
     // session_start (resume/fork/reload) disposes this instance's prior
     // registration first; a registration left by a *different* instance of the
     // extension in the same session is tolerated below (reused, not crashed).
@@ -470,23 +475,17 @@ export default function (pi) {
       scanRegistration = registerWorkflowResource({
         sessionId: ctx.sessionManager.getSessionId(),
         definition: {
-          name: "pi-security-analysis.scan",
+          name: SCAN_RESOURCE,
           version: 1,
           resolve: (args) => {
             if (script === null) {
               return { error: "workflows/scan.js is not available in this installation" };
             }
-            // A named-resource launch never receives the caller's args through
-            // the runner (pi-subagents forwards args only on the file/script
-            // channel); resolve() is the only place args can enter a named
-            // launch, so bake them into the script as a literal that scan.js
-            // falls back to. The core has already deep-copied and size-bounded
-            // the args (plain JSON, 16 KiB, bounded nesting); scan.js does the
-            // semantic validation, so an unsupported field behaves here exactly
-            // as it does on the file channel.
-            return {
-              script: `const piSecurityScanArgs = ${JSON.stringify(args ?? {})};\n${script}`,
-            };
+            // The core has already deep-copied and size-bounded the args
+            // (plain JSON, 16 KiB, bounded nesting); scan.js does the semantic
+            // validation, so an unsupported field behaves here exactly as it
+            // does on the file channel.
+            return scanControl.resolveScan(script, args);
           },
         },
       });
@@ -515,6 +514,7 @@ export default function (pi) {
   });
 
   pi.on("session_shutdown", () => {
+    scanControl.untrack();
     scanRegistration?.dispose();
     scanRegistration = undefined;
   });

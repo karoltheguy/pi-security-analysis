@@ -59,6 +59,8 @@ if (result.exists) {
   const handlers = {};
   const api = {
     registerTool: (def) => { registered.push(def.name); },
+    registerCommand: () => {},
+    events: { on: () => () => {}, emit: () => {} },
     on: (event, handler) => {
       (handlers[event] || (handlers[event] = [])).push(handler);
     },
